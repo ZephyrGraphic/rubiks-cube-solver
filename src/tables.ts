@@ -1,11 +1,13 @@
 // Move tables and pruning tables for Kociemba two-phase solver.
 // Built deterministically at startup using typed arrays and BFS.
 
-import { ALL_MOVES, BASIC_MOVES } from './cube.ts';
+import { ALL_MOVES } from './cube.ts';
+import { buildFlipSliceTwistPrun, buildSymTables } from './sym.ts';
 
 export const N_TWIST = 2187;       // 3^7
 export const N_FLIP = 2048;        // 2^11
 export const N_SLICE = 495;        // C(12, 4)
+export const N_SLICE_SORTED = 11880; // 495 * 24
 export const N_CP = 40320;         // 8!
 export const N_UDEP = 40320;       // 8!
 export const N_SLICE_PERM = 24;    // 4!
@@ -164,6 +166,51 @@ export function getSlicePerm(ep: ArrayLike<number>): number {
   return idx;
 }
 
+// Combined UD-slice combination + permutation of the 4 slice edges (8..11).
+// When slice === 0 (G1 state), getSliceSorted(ep) === getSlicePerm(ep) (0..23).
+export function getSliceSorted(ep: ArrayLike<number>): number {
+  const slice = getSlice(ep);
+  let p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+  let c = 0;
+  for (let i = 0; i < 12; i++) {
+    const v = ep[i];
+    if (v >= 8) {
+      if (c === 0) p0 = v;
+      else if (c === 1) p1 = v;
+      else if (c === 2) p2 = v;
+      else p3 = v;
+      c++;
+    }
+  }
+  let s0 = 0;
+  if (p1 < p0) s0++;
+  if (p2 < p0) s0++;
+  if (p3 < p0) s0++;
+  let s1 = 0;
+  if (p2 < p1) s1++;
+  if (p3 < p1) s1++;
+  const s2 = p3 < p2 ? 1 : 0;
+  return slice * 24 + ((s0 * 3 + s1) * 2 + s2);
+}
+
+function setSliceSorted(ep: Uint8Array, ss: number): void {
+  let idx = (ss / 24) | 0;
+  const perm = ss - idx * 24;
+  const p4 = new Uint8Array(4);
+  decodePerm(p4, 0, 4, perm);
+  let k = 4;
+  let otherEdge = 0;
+  for (let i = 11; i >= 0; i--) {
+    if (k > 0 && idx < C_NK[i][k - 1]) {
+      k--;
+      ep[i] = p4[k] + 8;
+    } else {
+      if (k > 0) idx -= C_NK[i][k - 1];
+      ep[i] = otherEdge++;
+    }
+  }
+}
+
 // Corner combination: positions of U-corners (0, 1, 2, 3) among 0..7.
 // 0 when cp[0..3] < 4 (solved state).
 export function getCComb(cp: ArrayLike<number>): number {
@@ -199,14 +246,18 @@ function setCComb(cp: Uint8Array, ccomb: number): void {
 
 export interface SolverTables {
   // Phase 1 move tables (18 moves)
-  twistMove: Uint16Array;      // N_TWIST * 18
-  flipMove: Uint16Array;       // N_FLIP * 18
-  sliceMove: Uint16Array;      // N_SLICE * 18
+  twistMove: Uint16Array;       // N_TWIST * 18
+  flipMove: Uint16Array;        // N_FLIP * 18
+  sliceMove: Uint16Array;       // N_SLICE * 18
+  sliceSortedMove: Uint16Array; // N_SLICE_SORTED * 18
+  cpMove1: Uint16Array;         // N_CP * 18
 
-  // Phase 1 pruning tables
-  sliceTwistPrun: Uint8Array;  // N_SLICE * N_TWIST
-  sliceFlipPrun: Uint8Array;   // N_SLICE * N_FLIP
-  twistFlipPrun: Uint8Array;   // N_TWIST * N_FLIP
+  // Phase 1 L2-cache pre-filter pruning tables (1 MB each) + full 3-coord symmetry table (67 MiB)
+  sliceTwistPrun: Uint8Array;   // N_SLICE * N_TWIST
+  sliceFlipPrun: Uint8Array;    // N_SLICE * N_FLIP
+  flipSliceRawToSym: Int32Array;
+  twistConj: Uint16Array;
+  flipSliceTwistPrun: Uint8Array;
 
   // Phase 2 move tables (10 moves)
   cpMove2: Uint16Array;        // N_CP * 10
@@ -225,6 +276,7 @@ function buildMoveTablesPhase1(): {
   twistMove: Uint16Array;
   flipMove: Uint16Array;
   sliceMove: Uint16Array;
+  sliceSortedMove: Uint16Array;
 } {
   const twistMove = new Uint16Array(N_TWIST * 18);
   const co = new Uint8Array(8);
@@ -271,16 +323,31 @@ function buildMoveTablesPhase1(): {
     }
   }
 
-  return { twistMove, flipMove, sliceMove };
+  const sliceSortedMove = new Uint16Array(N_SLICE_SORTED * 18);
+  for (let ss = 0; ss < N_SLICE_SORTED; ss++) {
+    setSliceSorted(ep, ss);
+    const base = ss * 18;
+    for (let m = 0; m < 18; m++) {
+      const mv = ALL_MOVES[m];
+      for (let i = 0; i < 12; i++) {
+        ep2[i] = ep[mv.ep[i]];
+      }
+      sliceSortedMove[base + m] = getSliceSorted(ep2);
+    }
+  }
+
+  return { twistMove, flipMove, sliceMove, sliceSortedMove };
 }
 
 function buildMoveTablesPhase2(): {
+  cpMove1: Uint16Array;
   cpMove2: Uint16Array;
   udepMove2: Uint16Array;
   slicePermMove2: Uint8Array;
   cCombMove2: Uint8Array;
   cpToCComb: Uint8Array;
 } {
+  const cpMove1 = new Uint16Array(N_CP * 18);
   const cpMove2 = new Uint16Array(N_CP * 10);
   const cpToCComb = new Uint8Array(N_CP);
   const arr8 = new Uint8Array(8);
@@ -289,11 +356,15 @@ function buildMoveTablesPhase2(): {
   for (let idx = 0; idx < N_CP; idx++) {
     decodePerm(arr8, 0, 8, idx);
     cpToCComb[idx] = getCComb(arr8);
-    const base = idx * 10;
-    for (let k = 0; k < 10; k++) {
-      const mv = ALL_MOVES[P2_MOVES[k]].cp;
+    const base1 = idx * 18;
+    for (let m = 0; m < 18; m++) {
+      const mv = ALL_MOVES[m].cp;
       for (let i = 0; i < 8; i++) out8[i] = arr8[mv[i]];
-      cpMove2[base + k] = encodePerm(out8, 0, 8);
+      cpMove1[base1 + m] = encodePerm(out8, 0, 8);
+    }
+    const base2 = idx * 10;
+    for (let k = 0; k < 10; k++) {
+      cpMove2[base2 + k] = cpMove1[base1 + P2_MOVES[k]];
     }
   }
 
@@ -332,7 +403,7 @@ function buildMoveTablesPhase2(): {
     }
   }
 
-  return { cpMove2, udepMove2, slicePermMove2, cCombMove2, cpToCComb };
+  return { cpMove1, cpMove2, udepMove2, slicePermMove2, cCombMove2, cpToCComb };
 }
 
 function buildPrun2D(
@@ -391,15 +462,13 @@ let cachedTables: SolverTables | null = null;
 export function getTables(): SolverTables {
   if (cachedTables !== null) return cachedTables;
 
-  // Reference BASIC_MOVES to keep imports clean if needed
-  void BASIC_MOVES;
-
-  const { twistMove, flipMove, sliceMove } = buildMoveTablesPhase1();
-  const { cpMove2, udepMove2, slicePermMove2, cCombMove2, cpToCComb } = buildMoveTablesPhase2();
+  const { twistMove, flipMove, sliceMove, sliceSortedMove } = buildMoveTablesPhase1();
+  const { cpMove1, cpMove2, udepMove2, slicePermMove2, cCombMove2, cpToCComb } = buildMoveTablesPhase2();
 
   const sliceTwistPrun = buildPrun2D(N_SLICE, N_TWIST, 18, sliceMove, twistMove);
   const sliceFlipPrun = buildPrun2D(N_SLICE, N_FLIP, 18, sliceMove, flipMove);
-  const twistFlipPrun = buildPrun2D(N_TWIST, N_FLIP, 18, twistMove, flipMove);
+  const sym = buildSymTables(twistMove, flipMove, sliceMove);
+  const flipSliceTwistPrun = buildFlipSliceTwistPrun(sym, twistMove, 8);
 
   const sliceCpPrun = buildPrun2D(N_SLICE_PERM, N_CP, 10, slicePermMove2, cpMove2);
   const sliceUdepPrun = buildPrun2D(N_SLICE_PERM, N_UDEP, 10, slicePermMove2, udepMove2);
@@ -409,9 +478,13 @@ export function getTables(): SolverTables {
     twistMove,
     flipMove,
     sliceMove,
+    sliceSortedMove,
+    cpMove1,
     sliceTwistPrun,
     sliceFlipPrun,
-    twistFlipPrun,
+    flipSliceRawToSym: sym.flipSliceRawToSym,
+    twistConj: sym.twistConj,
+    flipSliceTwistPrun,
     cpMove2,
     udepMove2,
     slicePermMove2,

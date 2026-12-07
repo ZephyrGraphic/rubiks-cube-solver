@@ -18,11 +18,10 @@ import {
   getCp,
   getFlip,
   getSlice,
-  getSlicePerm,
+  getSliceSorted,
   getTables,
   getTwist,
   getUdep,
-  MOVE_CP_FLAT,
   MOVE_EP_FLAT,
   N_CP,
   N_FLIP,
@@ -43,7 +42,8 @@ interface ViewState {
   twist: number;
   flip: number;
   slice: number;
-  cp: Uint8Array;
+  cpIdx: number;
+  sliceSortedIdx: number;
   ep: Uint8Array;
 }
 
@@ -107,9 +107,13 @@ export function solveCube(cube: CubieState, nodeBudget: number, tables?: SolverT
     twistMove,
     flipMove,
     sliceMove,
+    sliceSortedMove,
+    cpMove1,
     sliceTwistPrun,
     sliceFlipPrun,
-    twistFlipPrun,
+    flipSliceRawToSym,
+    twistConj,
+    flipSliceTwistPrun,
     cpMove2,
     udepMove2,
     slicePermMove2,
@@ -130,7 +134,8 @@ export function solveCube(cube: CubieState, nodeBudget: number, tables?: SolverT
       twist: getTwist(conj.co),
       flip: getFlip(conj.eo),
       slice: getSlice(conj.ep),
-      cp: conj.cp,
+      cpIdx: getCp(conj.cp),
+      sliceSortedIdx: getSliceSorted(conj.ep),
       ep: conj.ep,
     });
     const inv = invertCube(conj);
@@ -140,7 +145,8 @@ export function solveCube(cube: CubieState, nodeBudget: number, tables?: SolverT
       twist: getTwist(inv.co),
       flip: getFlip(inv.eo),
       slice: getSlice(inv.ep),
-      cp: inv.cp,
+      cpIdx: getCp(inv.cp),
+      sliceSortedIdx: getSliceSorted(inv.ep),
       ep: inv.ep,
     });
   }
@@ -159,10 +165,11 @@ export function solveCube(cube: CubieState, nodeBudget: number, tables?: SolverT
 
   const p1Moves = new Int32Array(32);
   const p2Moves = new Int32Array(32);
+  const cpStack = new Uint16Array(32);
+  const ssStack = new Uint16Array(32);
+  let validDepth = 0;
 
-  // Reusable scratch buffers for Phase 1 leaf evaluation
-  const cpA = new Uint8Array(8);
-  const cpB = new Uint8Array(8);
+  // Reusable scratch buffers for Phase 1 leaf evaluation (ep only, on survivors)
   const epA = new Uint8Array(12);
   const epB = new Uint8Array(12);
 
@@ -256,35 +263,35 @@ export function solveCube(cube: CubieState, nodeBudget: number, tables?: SolverT
   }
 
   function evaluatePhase1Leaf(lastFace: number): void {
-    const maxD2 = Math.min(8, maxLen - currentDepth1);
+    const maxD2 = Math.min(9, maxLen - currentDepth1);
     if (maxD2 < 0) return;
 
-    // Replay currentDepth1 moves on view.cp and view.ep
-    let srcCp = cpA;
-    let dstCp = cpB;
+    // Lazy prefix-cached coordinate replay for cp and sliceSorted (at G1, sliceSorted === slicePerm in 0..23)
+    let cp = cpStack[validDepth];
+    let slicePerm = ssStack[validDepth];
+    for (let d = validDepth; d < currentDepth1; d++) {
+      const m = p1Moves[d];
+      cp = cpMove1[cp * 18 + m];
+      slicePerm = sliceSortedMove[slicePerm * 18 + m];
+      cpStack[d + 1] = cp;
+      ssStack[d + 1] = slicePerm;
+    }
+    validDepth = currentDepth1;
+
+    const hCp = sliceCpPrun[slicePerm * N_CP + cp];
+    if (hCp > maxD2) return;
+
+    // Only replay ep for the small fraction of leaves that survive sliceCpPrun
     let srcEp = epA;
     let dstEp = epB;
-    srcCp.set(currentView.cp);
     srcEp.set(currentView.ep);
-
     for (let d = 0; d < currentDepth1; d++) {
-      const m = p1Moves[d];
-      const cOff = m * 8;
-      for (let i = 0; i < 8; i++) dstCp[i] = srcCp[MOVE_CP_FLAT[cOff + i]];
-      const eOff = m * 12;
+      const eOff = p1Moves[d] * 12;
       for (let i = 0; i < 12; i++) dstEp[i] = srcEp[MOVE_EP_FLAT[eOff + i]];
-      const tmpC = srcCp;
-      srcCp = dstCp;
-      dstCp = tmpC;
       const tmpE = srcEp;
       srcEp = dstEp;
       dstEp = tmpE;
     }
-
-    const cp = getCp(srcCp);
-    const slicePerm = getSlicePerm(srcEp);
-    const hCp = sliceCpPrun[slicePerm * N_CP + cp];
-    if (hCp > maxD2) return;
 
     const udep = getUdep(srcEp);
     const hUdep = sliceUdepPrun[slicePerm * N_UDEP + udep];
@@ -350,6 +357,7 @@ export function solveCube(cube: CubieState, nodeBudget: number, tables?: SolverT
         if (twistMove[tBase + m] !== 0) continue;
         if (flipMove[fBase + m] !== 0) continue;
         p1Moves[ply] = m;
+        if (validDepth > ply) validDepth = ply;
         evaluatePhase1Leaf(MOVE_FACE[m]);
         if (stopView || currentDepth1 > maxLen) return;
       }
@@ -359,21 +367,63 @@ export function solveCube(cube: CubieState, nodeBudget: number, tables?: SolverT
     const moves = P1_MOVES_BY_PREV[prevFace];
     const nextDepth = depthLeft - 1;
 
-    for (let i = 0; i < moves.length; i++) {
-      const m = moves[i];
-      const nSlice = sliceMove[sBase + m];
-      const nTwist = twistMove[tBase + m];
-      if (sliceTwistPrun[nSlice * N_TWIST + nTwist] > nextDepth) continue;
+    if (nextDepth <= 6) {
+      for (let i = 0; i < moves.length; i++) {
+        const m = moves[i];
+        const nSlice = sliceMove[sBase + m];
+        const nTwist = twistMove[tBase + m];
+        if (sliceTwistPrun[nSlice * N_TWIST + nTwist] > nextDepth) continue;
+        const nFlip = flipMove[fBase + m];
+        if (sliceFlipPrun[nSlice * N_FLIP + nFlip] > nextDepth) continue;
 
-      const nFlip = flipMove[fBase + m];
-      if (sliceFlipPrun[nSlice * N_FLIP + nFlip] > nextDepth) continue;
-      if (twistFlipPrun[nTwist * N_FLIP + nFlip] > nextDepth) continue;
+        const fsSym = flipSliceRawToSym[(nSlice << 11) | nFlip];
+        const pIdx = (fsSym >>> 4) * N_TWIST + twistConj[(nTwist << 4) | (fsSym & 15)];
+        const h = (pIdx & 1) === 0 ? (flipSliceTwistPrun[pIdx >>> 1] & 0xf) : (flipSliceTwistPrun[pIdx >>> 1] >>> 4);
+        if (h > nextDepth) continue;
 
-      p1Moves[ply] = m;
-      searchPhase1(nTwist, nFlip, nSlice, nextDepth, MOVE_FACE[m], ply + 1);
-      if (stopView || currentDepth1 > maxLen) return;
+        p1Moves[ply] = m;
+        if (validDepth > ply) validDepth = ply;
+        searchPhase1(nTwist, nFlip, nSlice, nextDepth, MOVE_FACE[m], ply + 1);
+        if (stopView || currentDepth1 > maxLen) return;
+      }
+    } else if (nextDepth <= 8) {
+      for (let i = 0; i < moves.length; i++) {
+        const m = moves[i];
+        const nSlice = sliceMove[sBase + m];
+        const nFlip = flipMove[fBase + m];
+        const nTwist = twistMove[tBase + m];
+        const fsSym = flipSliceRawToSym[(nSlice << 11) | nFlip];
+        const pIdx = (fsSym >>> 4) * N_TWIST + twistConj[(nTwist << 4) | (fsSym & 15)];
+        const h = (pIdx & 1) === 0 ? (flipSliceTwistPrun[pIdx >>> 1] & 0xf) : (flipSliceTwistPrun[pIdx >>> 1] >>> 4);
+        if (h > nextDepth) continue;
+
+        p1Moves[ply] = m;
+        if (validDepth > ply) validDepth = ply;
+        searchPhase1(nTwist, nFlip, nSlice, nextDepth, MOVE_FACE[m], ply + 1);
+        if (stopView || currentDepth1 > maxLen) return;
+      }
+    } else {
+      for (let i = 0; i < moves.length; i++) {
+        const m = moves[i];
+        const nSlice = sliceMove[sBase + m];
+        const nFlip = flipMove[fBase + m];
+        const nTwist = twistMove[tBase + m];
+        p1Moves[ply] = m;
+        if (validDepth > ply) validDepth = ply;
+        searchPhase1(nTwist, nFlip, nSlice, nextDepth, MOVE_FACE[m], ply + 1);
+        if (stopView || currentDepth1 > maxLen) return;
+      }
     }
   }
+
+  function getViewP1LowerBound(view: ViewState): number {
+    const fsSym = flipSliceRawToSym[(view.slice << 11) | view.flip];
+    const pIdx = (fsSym >>> 4) * N_TWIST + twistConj[(view.twist << 4) | (fsSym & 15)];
+    return (pIdx & 1) === 0 ? (flipSliceTwistPrun[pIdx >>> 1] & 0xf) : (flipSliceTwistPrun[pIdx >>> 1] >>> 4);
+  }
+
+  const viewH1 = new Uint8Array(6);
+  for (let v = 0; v < 6; v++) viewH1[v] = getViewP1LowerBound(views[v]);
 
   // Iterative deepening over Phase 1 depth, interleaved fairly across all 6 views
   for (let d1 = 0; d1 <= maxLen && !stopAll; d1++) {
@@ -383,15 +433,16 @@ export function solveCube(cube: CubieState, nodeBudget: number, tables?: SolverT
       if (bestMoves !== null && viewNodes[v] >= perViewBudget) continue;
       anyActive = true;
 
-      const view = views[v];
-      if (sliceTwistPrun[view.slice * N_TWIST + view.twist] > d1) continue;
-      if (sliceFlipPrun[view.slice * N_FLIP + view.flip] > d1) continue;
-      if (twistFlipPrun[view.twist * N_FLIP + view.flip] > d1) continue;
+      if (viewH1[v] > d1) continue;
 
+      const view = views[v];
       currentViewIdx = v;
       currentView = view;
       currentViewLimit = perViewBudget;
       stopView = false;
+      cpStack[0] = view.cpIdx;
+      ssStack[0] = view.sliceSortedIdx;
+      validDepth = 0;
       searchPhase1(view.twist, view.flip, view.slice, d1, 6, 0);
     }
     if (!anyActive && bestMoves !== null) break;
@@ -405,13 +456,14 @@ export function solveCube(cube: CubieState, nodeBudget: number, tables?: SolverT
     for (let d1 = 0; d1 <= 14 && bestMoves === null; d1++) {
       currentDepth1 = d1;
       for (let v = 0; v < 6 && bestMoves === null; v++) {
+        if (viewH1[v] > d1) continue;
         const view = views[v];
-        if (sliceTwistPrun[view.slice * N_TWIST + view.twist] > d1) continue;
-        if (sliceFlipPrun[view.slice * N_FLIP + view.flip] > d1) continue;
-        if (twistFlipPrun[view.twist * N_FLIP + view.flip] > d1) continue;
         currentViewIdx = v;
         currentView = view;
         stopView = false;
+        cpStack[0] = view.cpIdx;
+        ssStack[0] = view.sliceSortedIdx;
+        validDepth = 0;
         searchPhase1(view.twist, view.flip, view.slice, d1, 6, 0);
       }
     }
